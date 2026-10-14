@@ -20,8 +20,7 @@ def init_module(env: dict):
     UI, BI, MN = env["templates"].env.globals.get("UI"), env["tools"]["built_ins"], env["tools"]["muninn"]
     HG = MN.huginn
     IM = env["InterfaceManager"](nesting_level=1, db_path="muninn/im_registry.db")
-    TM = BI.TabManager(namespace="muninn_pads", tab_bar_id="mn-pad-tabs", content_id="mn-pad-body", render_content_fn=_pad_render, intent_prefix="muninn_pads", IM=IM, nesting_level=1,
-                       empty={"tabs": {"new": {"id": "new", "label": "New pad", "order": 0}}, "active": "new"})   # "new" is a placeholder the render replaces with a real pad, so the tab list is never empty
+    TM = BI.TabManager(namespace="muninn_pads", tab_bar_id="mn-pad-tabs", content_id="mn-pad-body", render_content_fn=_pad_render, intent_prefix="muninn_pads", IM=IM, nesting_level=1, empty={"tabs": {"new": {"id": "new", "label": "New pad", "order": 0}}, "active": "new"})   # "new" is a placeholder the render replaces with a real pad, so the tab list is never empty
     IM.scripts.update({f"muninn_{k}": [fn] for k, fn in {"view": _h_view, "capture": _h_capture, "link": _h_link, "next": _h_next, "pin": _h_pin, "card_edit": _h_card_edit, "card_save": _h_card_save, "import": _h_import,
                        "pad_save": _h_pad_save, "pad_set": _h_pad_set, "pad_delete": _h_pad_delete, "pad_note": _h_pad_note, "pad_answer": _h_pad_answer, "suggest": _h_suggest,
                        "huginn_save": _h_huginn_save, "huginn_me": _h_huginn_me, "charter_save": _h_charter_save, "huginn_run": _h_huginn_run, "pads_open_tab": _h_pad_tab_new, "pads_close_tab": _h_pad_tab_close}.items()})
