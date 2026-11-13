@@ -3,12 +3,14 @@
 Muninn - the UI over the Muninn memory tool (tools/muninn): capture anything, see it by thread, pick a thread back up.
 Views: Today (@commands waiting for one tap, pinned and dated next steps, slipped ones shown once, parked ones out of view, what the assistant is waiting on you for, what arrived while you were away), Recent (newest captures),
 Pads (free scratch text in tabs - the portal's TabManager - saved as you type, kept until its content is dealt with), Pile (closed pads),
-Thread (card, the assistant's proposed card update, next steps, tried, questions, timeline), Search, Import (a Markdown document split at its ## headings into thread pages), Huginn (the assistant: settings, charter, log).
+Thread (card, the assistant's proposed card update, next steps, tried, questions, timeline), Search, Import (a Markdown document split at its ## headings into thread pages), Huginn (the assistant: settings, charter, log),
+Project (a shared project's state page, its issues by status, proposals from AIs, its files - each read rendered and edited - and its data/ files put in place in the portal; export and import of what a mask sees).
 Everything is stored by the tool, per login; this module holds only which view each person had open.
 """
 import json, secrets, difflib
 from datetime import datetime, timedelta
-from fastapi import APIRouter, Request
+from fastapi import APIRouter, Request, UploadFile, File
+from fastapi.responses import HTMLResponse, Response
 
 MODULE_META = {"label": "Muninn", "icon": "&#x1F426;", "description": "Capture anything, find it again, pick a thread back up"}
 router = APIRouter()
@@ -16,14 +18,14 @@ ENV = {}
 UI = BI = IM = MN = HG = TM = None
 
 def init_module(env: dict):
-    global UI, BI, IM, MN, HG, TM
+    global UI, BI, IM, MN, HG, TM, PR
     ENV.update(env)
     UI, BI, MN = env["templates"].env.globals.get("UI"), env["tools"]["built_ins"], env["tools"]["muninn"]
-    HG = MN.huginn
+    HG, PR = MN.huginn, MN.projects
     IM = env["InterfaceManager"](nesting_level=1, db_path=f"""{env["data_dir"]}/im_registry.db""")
     TM = BI.TabManager(namespace="muninn_pads", tab_bar_id="mn-pad-tabs", content_id="mn-pad-body", render_content_fn=_pad_render, intent_prefix="muninn_pads", IM=IM, nesting_level=1,
                        empty={"tabs": {"new": {"id": "new", "label": "New pad", "order": 0}}, "active": "new"})   # "new" is a placeholder the render replaces with a real pad, so the tab list is never empty
-    IM.scripts.update({f"muninn_{k}": [fn] for k, fn in {"view": _h_view, "capture": _h_capture, "link": _h_link, "next": _h_next, "pin": _h_pin, "next_set": _h_next_set, "card_edit": _h_card_edit, "card_save": _h_card_save, "card_answer": _h_card_answer, "import": _h_import,
+    IM.scripts.update({f"muninn_{k}": [fn] for k, fn in {"pfile_edit": _h_pfile_edit, "pfile_save": _h_pfile_save, "issue_set": _h_issue_set, "prop_answer": _h_prop_answer, "place": _h_place, "view": _h_view, "capture": _h_capture, "link": _h_link, "next": _h_next, "pin": _h_pin, "next_set": _h_next_set, "card_edit": _h_card_edit, "card_save": _h_card_save, "card_answer": _h_card_answer, "import": _h_import,
                        "pad_save": _h_pad_save, "pad_set": _h_pad_set, "pad_delete": _h_pad_delete, "pad_note": _h_pad_note, "pad_answer": _h_pad_answer, "suggest": _h_suggest, "cmd": _h_cmd,
                        "huginn_save": _h_huginn_save, "huginn_refresh": _h_huginn_refresh, "huginn_me": _h_huginn_me, "charter_save": _h_charter_save, "huginn_run": _h_huginn_run, "survey_me": _h_survey_me, "survey_settings": _h_survey_settings, "absorb": _h_absorb, "moot_keep": _h_moot_keep, "reduce_set": _h_reduce_set, "reduce_destroy": _h_reduce_destroy, "reduce_seal": _h_reduce_seal, "archive": _h_archive, "pads_open_tab": _h_pad_tab_new, "pads_close_tab": _h_pad_tab_close}.items()})
 
@@ -295,6 +297,66 @@ async def _h_archive(request, payload, imr):
     except ValueError as e: html = _reduce_html(user, f"Not opened - {e}.")
     return await _show(request, imr, {"view": "reduce"}, html)
 
+# --- Projects (tools/muninn/projects.py: shared files read through masks) ---
+
+_STATE_FILES = ("context/STATE.md", "STATE.md")   # the project's at-a-glance page, where it has one
+
+def _md(text: str) -> str: return BI.md_plus_transpiler(text, mode="extended")
+def _status_of(i: dict) -> str: return i["cells"].get("status", "").strip("* ").lower()
+
+def _issue_board(slug: str, user: str) -> str:
+    """Issues in columns by status; each status is a choice that changes the row in its file."""
+    its = PR.issues(slug, user)
+    pick = lambda i: f"""<select class="module-select" name="value" style="width:auto" hx-post="/im/in" hx-target="body" hx-swap="none" hx-trigger="change" hx-vals='{json.dumps({"type": "muninn_issue_set", "lvl": 1, "slug": slug, "iid": i["id"]})}'>{"".join(f'<option{" selected" if s == _status_of(i) else ""}>{s}</option>' for s in PR.STATUSES)}</select>"""
+    card = lambda i: f"""<div class="mn-issue"><b>{UI.escape(i["id"])}</b> {UI.escape(i["cells"].get("issue", ""))}<div class="row">{pick(i)}<span class="status-label">{UI.escape(i["cells"].get("where", ""))}</span></div></div>"""
+    cols = "".join(f"""<div><div class="list-panel-title">{st} ({sum(1 for i in its if _status_of(i) == st)})</div>{"".join(card(i) for i in its if _status_of(i) == st) or _empty("none")}</div>""" for st in PR.STATUSES)
+    return f"""<div class="mn-board">{cols}</div>""" if its else _empty("No issue table in this project (a Markdown table with an ID column and a Status column).")
+
+def _project_html(user: str, slug: str, note: str = "") -> str:
+    fs, m = PR.files(slug, user), PR._meta(slug)
+    state = next((f for f in _STATE_FILES if f in fs), "")
+    owner = user == m.get("owner") or not m.get("owner")
+    props = "".join(f"""<div class="quote-block"><b>{UI.escape(r["by"])}</b> proposes a change to <span class="mono">{UI.escape(r["file"])}</span>: {UI.escape(r["why"])} <span class="status-label">{_when(r["t"])}</span><div class="row"><button class="ui-btn" {_post("prop_answer", slug=slug, pid=r["id"], accept="1")}>Accept</button><button class="ui-btn" {_post("prop_answer", slug=slug, pid=r["id"], accept="")}>Decline</button></div></div>""" for r in PR.proposals(slug)) if owner else ""
+    place_btn = lambda p: f"""<button class="ui-btn" {_post("place", slug=slug, file=p["file"])}>Put in place</button>""" if p["state"] == "missing" else f"""<button class="ui-btn" {_post("place", slug=slug, file=p["file"], replace="1")} hx-confirm="Replace the portal's file with this one? The portal's file is kept first in the project (.muninn/replaced).">Replace the portal's file</button>""" if p["state"] == "differs" else ""
+    placed = "".join(f"""<div class="row"><span class="mono grow">{UI.escape(p["file"])}</span><span class="status-label">{p["state"]}</span>{place_btn(p)}</div>""" for p in PR.placed(slug, user))
+    files = "".join(f"""<div class="side-list-item" {_post("view", view="pfile", slug=slug, q=f)}><span class="side-list-item-title mono">{UI.escape(f)}</span></div>""" for f in fs if not f.startswith("data/"))
+    io_ = f"""<div class="status-label">Export: a zip of what you see of this project. Import: a zip back; it first shows what each file would do.</div><div class="row"><a class="ui-btn" href="/module/muninn/projects/{slug}/export" download>Export what I see</a><form class="row" hx-post="/module/muninn/projects/{slug}/import" hx-encoding="multipart/form-data" hx-target="#mn-main"><input type="file" name="zip" accept=".zip" required><button class="ui-btn">Import</button></form></div>"""
+    about = f"""<div class="status-label">{UI.escape(m["about"])}</div>""" if m.get("about") else ""
+    return f"""<h3>{UI.escape(m.get("name") or slug)}</h3>{about}{note}
+               {_section("At a glance (" + state + ")", _md(PR.read(slug, state, user)) if state else _empty("No STATE.md in this project."))}
+               {_section(f"Proposals ({len(PR.proposals(slug))})", props) if props else ""}
+               {_section("Issues", _issue_board(slug, user))}
+               {_section("Files (" + str(sum(1 for f in fs if not f.startswith("data/"))) + ")", files or _empty("none"), False)}
+               {_section("Files for the portal's data/", placed or _empty("This project has no data/ folder."), False)}
+               {_section("Export and import", io_, False)}"""
+
+def _pfile_html(user: str, slug: str, rel: str, editing: bool = False) -> str:
+    text, can = PR.read(slug, rel, user), PR._may(slug, user, "write", rel)
+    shown = _md(text) if rel.endswith(".md") else f"""<pre class="mono">{UI.escape(text)}</pre>"""
+    form = f"""<form {_post("pfile_save", slug=slug, file=rel)}><textarea name="text" class="cm-input mono mn-pad-text">{UI.escape(text)}</textarea><div class="row"><button class="ui-btn">{"Save" if PR.how(slug, user) == "direct" else "Propose this change"}</button><button type="button" class="ui-btn" {_post("view", view="pfile", slug=slug, q=rel)}>Cancel</button></div></form>"""
+    edit = f"""<button class="ui-btn" {_post("pfile_edit", slug=slug, file=rel)}>Edit</button>""" if can and not editing else ""
+    return f"""<div class="row"><button class="ui-btn" {_post("view", view="project", slug=slug)}>&#x2190; {UI.escape(PR._meta(slug).get("name") or slug)}</button><b class="mono grow">{UI.escape(rel)}</b>{edit}</div>{form if editing else shown}"""
+
+async def _h_pfile_edit(request, payload, imr): return await _show(request, imr, {"view": "pfile", "slug": payload["slug"], "q": payload["file"]}, _pfile_html(_user(request), payload["slug"], payload["file"], True))
+
+async def _h_pfile_save(request, payload, imr):
+    user, slug = _user(request), payload["slug"]
+    got = PR.save(slug, payload["file"], payload.get("text", "").replace("\r\n", "\n"), user)
+    if got["done"] == "written": return await _show(request, imr, {"view": "pfile", "slug": slug, "q": payload["file"]})
+    return await _show(request, imr, {"view": "project", "slug": slug}, _project_html(user, slug, '<div class="status-label">Proposed: the owner sees it under Proposals.</div>'))
+
+async def _h_issue_set(request, payload, imr):
+    got = PR.set_cell(payload["slug"], payload["iid"], "status", payload["value"], _user(request))
+    return await _show(request, imr, {"view": "project", "slug": payload["slug"]}, _project_html(_user(request), payload["slug"], f"""<div class="status-label">{UI.escape(payload["iid"])}: {UI.escape(payload["value"])} ({got["done"]})</div>"""))
+
+async def _h_prop_answer(request, payload, imr):
+    PR.answer(payload["slug"], payload["pid"], bool(payload.get("accept")), _user(request))
+    return await _show(request, imr, {"view": "project", "slug": payload["slug"]})
+
+async def _h_place(request, payload, imr):
+    got = PR.put_in_place(payload["slug"], payload["file"], _user(request), bool(payload.get("replace")))
+    return await _show(request, imr, {"view": "project", "slug": payload["slug"]}, _project_html(_user(request), payload["slug"], f"""<div class="status-label">{UI.escape(payload["file"])}: {got["done"]}. {got.get("note", "")}</div>"""))
+
 # --- Huginn ---
 
 def _due_elsewhere(user: str) -> list:
@@ -348,6 +410,8 @@ async def _main_html(request, v: dict) -> str:
     if v.get("view") == "thread" and v.get("slug"): return _thread_html(user, v["slug"])
     if v.get("view") == "search" and v.get("q"): return _search_html(user, v["q"])
     if v.get("view") == "import": return _import_html()
+    if v.get("view") == "project" and v.get("slug"): return _project_html(user, v["slug"])
+    if v.get("view") == "pfile" and v.get("slug") and v.get("q"): return _pfile_html(user, v["slug"], v["q"])
     return await _today_html(request)
 
 def _side_html(user: str, active: str = "") -> str:
@@ -356,6 +420,7 @@ def _side_html(user: str, active: str = "") -> str:
     rows = "".join(f"""<div class="side-list-item{" active" if t["slug"] == active else ""}" {_post("view", view="thread", slug=t["slug"])}><span class="side-list-item-title">{UI.escape(t["title"])}</span><span class="status-label">{t["count"]}{f' &#xB7; {t["open"]} next' if t["open"] else ""}</span></div>""" for t in ts)
     return f"""<form {_post("view", view="search")}><input name="q" class="module-select" placeholder="Search captures and cards" required></form>
                <div class="row"><button class="ui-btn" {_post("view", view="today")}>Today</button><button class="ui-btn" {_post("view", view="recent")}>Recent</button><button class="ui-btn" {_post("view", view="import")}>Import</button><button class="ui-btn" {_post("view", view="huginn")}>Huginn</button><button class="ui-btn" {_post("view", view="reduce")} title="What can leave the live notes: destroy or seal into an encrypted archive">Reduce</button></div>
+               <div class="list-panel-hd"><span class="list-panel-title">Projects ({len(ps := PR.projects(user))})</span></div>{"".join(f'<div class="side-list-item{" active" if p["slug"] == active else ""}" {_post("view", view="project", slug=p["slug"])}><span class="side-list-item-title">{UI.escape(p["name"])}</span></div>' for p in ps) or _empty("A project is a folder under data/_tools/muninn/projects/.")}
                <div class="list-panel-hd"><span class="list-panel-title">Pads ({len(open_pads)})</span><button class="btn-icon" title="New pad" {_post("pads_open_tab")}>+</button></div>{pad_rows}
                <div class="row"><button class="ui-btn" {_post("view", view="pile")}>Pile ({piled})</button></div>
                <div class="list-panel-hd"><span class="list-panel-title">Threads ({len(ts)})</span></div>{rows or _empty("Threads appear when a capture has a #tag.")}
@@ -368,7 +433,7 @@ async def _show(request, imr, v: dict, main: str = None):
     HG.ensure_worker()
     await ENV["set_state"](request, v, scope="user", namespace="muninn", key="view")
     imr.oob(main if main is not None else await _main_html(request, v), "mn-main")
-    return imr.oob(_side_html(_user(request), v.get("slug", "") if v.get("view") in ("thread", "pad") else ""), "mn-side")
+    return imr.oob(_side_html(_user(request), v.get("slug", "") if v.get("view") in ("thread", "pad", "project", "pfile") else ""), "mn-side")
 
 # --- Intent handlers ---
 
@@ -514,8 +579,27 @@ async def root(request: Request):
     side = UI.toolbar(side="left", content=f'<div id="mn-side" class="scroll-pane">{_side_html(user, v.get("slug", "") if v.get("view") in ("thread", "pad") else "")}</div>', size="15rem", overlay=False, start_open=True, resizable=True, id="mn-left", nesting_level=1, phone_closed=True, close_on_select=True)   # phones: the view first; the list closes after a choice
     return ENV["templates"].TemplateResponse(name="base.html", request=request, context={"request": request, "user": request.state.user, "nesting_level": 1, "shell_id": IM.branch_id, "toolbars": {"left": side}, "content": f'<div id="mn-main" class="scroll-pane">{await _main_html(request, v)}</div>{MN.KEEP_JS}', "extra_css": CSS + BI.MD_BLOCK_CSS})
 
+@router.get("/projects/{slug}/export")
+async def project_export(request: Request, slug: str): return Response(PR.export(slug, _user(request)), media_type="application/zip", headers={"Content-Disposition": f"""attachment; filename="{MN.slug(slug)}-{_user(request)}.zip\""""})
+
+PENDING = {}   # (user, project) -> the zip being imported, between "what it would change" and "apply"
+
+@router.post("/projects/{slug}/import", response_class=HTMLResponse)
+async def project_import(request: Request, slug: str, zip: UploadFile = File(...)):
+    """First step of an import: what each file would do. Nothing is written until applied."""
+    PENDING[(_user(request), slug)] = data = await zip.read()
+    rows = "".join(f"""<div class="row"><span class="mono grow">{UI.escape(r["file"])}</span><span class="status-label">{r["state"]}</span></div>""" for r in PR.import_preview(slug, data, _user(request)))
+    return HTMLResponse(f"""<h3>Import into {UI.escape(slug)}</h3>{rows or _empty("Nothing in it.")}<div class="row"><button class="ui-btn" hx-post="/module/muninn/projects/{slug}/import/apply" hx-target="#mn-main">Apply the new and changed files</button><button class="ui-btn" {_post("view", view="project", slug=slug)}>Cancel</button></div><div class="status-label">Every file it replaces is kept first. Refused files are not written.</div>""")
+
+@router.post("/projects/{slug}/import/apply", response_class=HTMLResponse)
+async def project_import_apply(request: Request, slug: str):
+    done = PR.import_apply(slug, PENDING.pop((_user(request), slug)), _user(request))
+    return HTMLResponse(_project_html(_user(request), slug, f"""<div class="status-label">Imported: {", ".join(f'{r["file"]} ({r["done"]})' for r in done) or "nothing changed"}.</div>"""))
+
 CSS = """
 .mn-l-next{color:var(--accent);}
+.mn-board{display:grid;grid-template-columns:repeat(auto-fit,minmax(12rem,1fr));gap:.5rem;}
+.mn-issue{border:1px solid var(--border);border-radius:var(--radius);padding:.3rem;margin:.2rem 0;font-size:.85em;}
 .mn-l-question{color:#ffcc00;}
 .mn-l-tried{opacity:.75;font-style:italic;}
 .mn-l-command{color:#7fd1ff;font-family:var(--font-mono);}
