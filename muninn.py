@@ -9,7 +9,7 @@ Everything is stored by the tool, per login; this module holds only which view e
 """
 import json, secrets, difflib
 from datetime import datetime, timedelta
-from fastapi import APIRouter, Request, UploadFile, File
+from fastapi import APIRouter, Request, UploadFile, File, Form
 from fastapi.responses import HTMLResponse, Response
 
 MODULE_META = {"label": "Muninn", "icon": "&#x1F426;", "description": "Capture anything, find it again, pick a thread back up"}
@@ -328,7 +328,17 @@ def _project_html(user: str, slug: str, note: str = "") -> str:
                {_section("Issues", _issue_board(slug, user))}
                {_section("Files (" + str(sum(1 for f in fs if not f.startswith("data/"))) + ")", files or _empty("none"), False)}
                {_section("Files for the portal's data/", placed or _empty("This project has no data/ folder."), False)}
+               {_section("Who sees what", _masks_html(slug), False)}
                {_section("Export and import", io_, False)}"""
+
+def _masks_html(slug: str) -> str:
+    """Who sees and changes what, in words. Changed by the owner in _project.json (under Files)."""
+    m = PR._meta(slug)
+    rows = "".join(f"""<div class="row"><b class="mono">{UI.escape(w)}</b><span class="grow status-label">reads {UI.escape(", ".join(k.get("read") or []) or "nothing")}; changes {UI.escape(", ".join(k.get("write") or []) or "nothing")}{" (as proposals the owner answers)" if k.get("how", "propose") == "propose" and k.get("write") else ""}</span></div>""" for w, k in (m.get("masks") or {}).items())
+    return f"""<div class="row"><b>{UI.escape(m.get("owner") or "nobody")}</b><span class="grow status-label">owner: sees and changes everything{"" if m.get("owner") else " (with no owner, everyone does)"}</span></div>{rows or _empty("Nobody else sees anything of it.")}<div class="status-label">agent:local is a model on your own machines working for whoever started it; agent:claude an outside one. Neither ever gets more than the person it works for.</div>"""
+
+def _project_new_html(note: str = "") -> str:
+    return f"""<h3>New project</h3>{note}<form class="col" hx-post="/module/muninn/projects/new" hx-encoding="multipart/form-data" hx-target="#mn-main"><input name="name" class="module-select" placeholder="Name" required><input name="about" class="module-select" placeholder="What it is about (one line)"><div class="status-label">To start from files (a starter, or another project's export): its zip. Its _project.json gives the name, about and who may see what; you are the owner whatever it says.</div><input type="file" name="zip" accept=".zip"><div class="row"><button class="ui-btn">Make it</button></div></form>"""
 
 def _pfile_html(user: str, slug: str, rel: str, editing: bool = False) -> str:
     text, can = PR.read(slug, rel, user), PR._may(slug, user, "write", rel)
@@ -412,6 +422,7 @@ async def _main_html(request, v: dict) -> str:
     if v.get("view") == "import": return _import_html()
     if v.get("view") == "project" and v.get("slug"): return _project_html(user, v["slug"])
     if v.get("view") == "pfile" and v.get("slug") and v.get("q"): return _pfile_html(user, v["slug"], v["q"])
+    if v.get("view") == "project_new": return _project_new_html()
     return await _today_html(request)
 
 def _side_html(user: str, active: str = "") -> str:
@@ -420,7 +431,7 @@ def _side_html(user: str, active: str = "") -> str:
     rows = "".join(f"""<div class="side-list-item{" active" if t["slug"] == active else ""}" {_post("view", view="thread", slug=t["slug"])}><span class="side-list-item-title">{UI.escape(t["title"])}</span><span class="status-label">{t["count"]}{f' &#xB7; {t["open"]} next' if t["open"] else ""}</span></div>""" for t in ts)
     return f"""<form {_post("view", view="search")}><input name="q" class="module-select" placeholder="Search captures and cards" required></form>
                <div class="row"><button class="ui-btn" {_post("view", view="today")}>Today</button><button class="ui-btn" {_post("view", view="recent")}>Recent</button><button class="ui-btn" {_post("view", view="import")}>Import</button><button class="ui-btn" {_post("view", view="huginn")}>Huginn</button><button class="ui-btn" {_post("view", view="reduce")} title="What can leave the live notes: destroy or seal into an encrypted archive">Reduce</button></div>
-               <div class="list-panel-hd"><span class="list-panel-title">Projects ({len(ps := PR.projects(user))})</span></div>{"".join(f'<div class="side-list-item{" active" if p["slug"] == active else ""}" {_post("view", view="project", slug=p["slug"])}><span class="side-list-item-title">{UI.escape(p["name"])}</span></div>' for p in ps) or _empty("A project is a folder under data/_tools/muninn/projects/.")}
+               <div class="list-panel-hd"><span class="list-panel-title">Projects ({len(ps := PR.projects(user))})</span><button class="btn-icon" title="New project" {_post("view", view="project_new")}>+</button></div>{"".join(f'<div class="side-list-item{" active" if p["slug"] == active else ""}" {_post("view", view="project", slug=p["slug"])}><span class="side-list-item-title">{UI.escape(p["name"])}</span></div>' for p in ps) or _empty("A project is a folder under data/_tools/muninn/projects/.")}
                <div class="list-panel-hd"><span class="list-panel-title">Pads ({len(open_pads)})</span><button class="btn-icon" title="New pad" {_post("pads_open_tab")}>+</button></div>{pad_rows}
                <div class="row"><button class="ui-btn" {_post("view", view="pile")}>Pile ({piled})</button></div>
                <div class="list-panel-hd"><span class="list-panel-title">Threads ({len(ts)})</span></div>{rows or _empty("Threads appear when a capture has a #tag.")}
@@ -578,6 +589,15 @@ async def root(request: Request):
     if "wiki" in ENV["services"]: HG.save_places(user, ENV["services"]["wiki"]["pages"](request))   # what Huginn may suggest as a place in the wiki for this login
     side = UI.toolbar(side="left", content=f'<div id="mn-side" class="scroll-pane">{_side_html(user, v.get("slug", "") if v.get("view") in ("thread", "pad") else "")}</div>', size="15rem", overlay=False, start_open=True, resizable=True, id="mn-left", nesting_level=1, phone_closed=True, close_on_select=True)   # phones: the view first; the list closes after a choice
     return ENV["templates"].TemplateResponse(name="base.html", request=request, context={"request": request, "user": request.state.user, "nesting_level": 1, "shell_id": IM.branch_id, "toolbars": {"left": side}, "content": f'<div id="mn-main" class="scroll-pane">{await _main_html(request, v)}</div>{MN.KEEP_JS}', "extra_css": CSS + BI.MD_BLOCK_CSS})
+
+@router.post("/projects/new", response_class=HTMLResponse)
+async def project_new(request: Request, name: str = Form(...), about: str = Form(""), zip: UploadFile = File(None)):
+    """A new project owned by whoever makes it, empty or from a zip."""
+    user, data = _user(request), (await zip.read()) if zip and zip.filename else b""
+    try: slug = PR.new_from(data, user, MN.slug(name)) if data else PR.new(MN.slug(name), name, about, user)
+    except FileExistsError as e: return HTMLResponse(_project_new_html(f"""<div class="status-label">{UI.escape(str(e))}</div>"""))
+    if data and about: PR._write(slug, "_project.json", json.dumps({**PR._meta(slug), "about": about}, indent=1, ensure_ascii=False), user)
+    return HTMLResponse(_project_html(user, slug, '<div class="status-label">Made. You own it; nobody else sees it until a mask gives them something (Who sees what).</div>') + f"""<div id="mn-side" hx-swap-oob="innerHTML">{_side_html(user, slug)}</div>""")
 
 @router.get("/projects/{slug}/export")
 async def project_export(request: Request, slug: str): return Response(PR.export(slug, _user(request)), media_type="application/zip", headers={"Content-Disposition": f"""attachment; filename="{MN.slug(slug)}-{_user(request)}.zip\""""})
