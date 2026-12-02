@@ -25,7 +25,7 @@ def init_module(env: dict):
     IM = env["InterfaceManager"](nesting_level=1, db_path=f"""{env["data_dir"]}/im_registry.db""")
     TM = BI.TabManager(namespace="muninn_pads", tab_bar_id="mn-pad-tabs", content_id="mn-pad-body", render_content_fn=_pad_render, intent_prefix="muninn_pads", IM=IM, nesting_level=1,
                        empty={"tabs": {"new": {"id": "new", "label": "New pad", "order": 0}}, "active": "new"})   # "new" is a placeholder the render replaces with a real pad, so the tab list is never empty
-    IM.scripts.update({f"muninn_{k}": [fn] for k, fn in {"pfile_edit": _h_pfile_edit, "pfile_save": _h_pfile_save, "issue_set": _h_issue_set, "prop_answer": _h_prop_answer, "place": _h_place, "view": _h_view, "capture": _h_capture, "link": _h_link, "next": _h_next, "pin": _h_pin, "next_set": _h_next_set, "card_edit": _h_card_edit, "card_save": _h_card_save, "card_answer": _h_card_answer, "import": _h_import,
+    IM.scripts.update({f"muninn_{k}": [fn] for k, fn in {"pfile_edit": _h_pfile_edit, "pfile_save": _h_pfile_save, "pfile_new": _h_pfile_new, "issue_set": _h_issue_set, "prop_answer": _h_prop_answer, "place": _h_place, "view": _h_view, "capture": _h_capture, "link": _h_link, "next": _h_next, "pin": _h_pin, "next_set": _h_next_set, "card_edit": _h_card_edit, "card_save": _h_card_save, "card_answer": _h_card_answer, "import": _h_import,
                        "pad_save": _h_pad_save, "pad_set": _h_pad_set, "pad_delete": _h_pad_delete, "pad_note": _h_pad_note, "pad_answer": _h_pad_answer, "suggest": _h_suggest, "cmd": _h_cmd,
                        "huginn_save": _h_huginn_save, "huginn_refresh": _h_huginn_refresh, "huginn_me": _h_huginn_me, "charter_save": _h_charter_save, "huginn_run": _h_huginn_run, "survey_me": _h_survey_me, "survey_settings": _h_survey_settings, "absorb": _h_absorb, "moot_keep": _h_moot_keep, "reduce_set": _h_reduce_set, "reduce_destroy": _h_reduce_destroy, "reduce_seal": _h_reduce_seal, "archive": _h_archive, "pads_open_tab": _h_pad_tab_new, "pads_close_tab": _h_pad_tab_close}.items()})
 
@@ -326,7 +326,7 @@ def _project_html(user: str, slug: str, note: str = "") -> str:
                {_section("At a glance (" + state + ")", _md(PR.read(slug, state, user)) if state else _empty("No STATE.md in this project."))}
                {_section(f"Proposals ({len(PR.proposals(slug))})", props) if props else ""}
                {_section("Issues", _issue_board(slug, user))}
-               {_section("Files (" + str(sum(1 for f in fs if not f.startswith("data/"))) + ")", files or _empty("none"), False)}
+               {_section("Files (" + str(sum(1 for f in fs if not f.startswith("data/"))) + ")", (files or _empty("none")) + _pfile_new_html(slug, user), False)}
                {_section("Files for the portal's data/", placed or _empty("This project has no data/ folder."), False)}
                {_section("Who sees what", _masks_html(slug), False)}
                {_section("Export and import", io_, False)}"""
@@ -339,6 +339,18 @@ def _masks_html(slug: str) -> str:
 
 def _project_new_html(note: str = "") -> str:
     return f"""<h3>New project</h3>{note}<form class="col" hx-post="/module/muninn/projects/new" hx-encoding="multipart/form-data" hx-target="#mn-main"><input name="name" class="module-select" placeholder="Name" required><input name="about" class="module-select" placeholder="What it is about (one line)"><div class="status-label">To start from files (a starter, or another project's export): its zip. Its _project.json gives the name, about and who may see what; you are the owner whatever it says.</div><input type="file" name="zip" accept=".zip"><div class="row"><button class="ui-btn">Make it</button></div></form>"""
+
+def _pfile_new_html(slug: str, user: str) -> str:
+    """A new file by its path in the project (folders are made by the path: plans/sylus-voice/PLAN.md); written directly or proposed, as the person's mask says. Opens it to edit."""
+    if not PR._may(slug, user, "write", "x.md"): return ""
+    return f"""<form class="row" {_post("pfile_new", slug=slug)}><input name="file" class="module-select grow mono" placeholder="new file: its path in the project, e.g. area/project/PLAN.md" required><button class="ui-btn">New file</button></form>"""
+
+async def _h_pfile_new(request, payload, imr):
+    user, slug, rel = _user(request), payload["slug"], "/".join(x for x in str(payload.get("file") or "").replace("\\", "/").split("/") if x not in ("", ".", ".."))
+    if not rel: return await _show(request, imr, {"view": "project", "slug": slug}, _project_html(user, slug, '<div class="status-label">Give the new file a path.</div>'))
+    if rel in PR.files(slug, user): return await _show(request, imr, {"view": "pfile", "slug": slug, "q": rel}, _pfile_html(user, slug, rel, True))   # it exists already: opened to edit, never written over
+    PR.save(slug, rel, f"""# {rel.rsplit("/", 1)[-1].rsplit(".", 1)[0]}\n""" if rel.endswith(".md") else "", user, "new file")
+    return await _show(request, imr, {"view": "pfile", "slug": slug, "q": rel}, _pfile_html(user, slug, rel, True)) if rel in PR.files(slug, user) else await _show(request, imr, {"view": "project", "slug": slug}, _project_html(user, slug, '<div class="status-label">Proposed: the owner sees it under Proposals.</div>'))
 
 def _pfile_html(user: str, slug: str, rel: str, editing: bool = False) -> str:
     text, can = PR.read(slug, rel, user), PR._may(slug, user, "write", rel)
