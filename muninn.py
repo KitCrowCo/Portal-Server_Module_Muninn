@@ -307,9 +307,9 @@ def _status_of(i: dict) -> str: return i["cells"].get("status", "").strip("* ").
 def _issue_board(slug: str, user: str) -> str:
     """Issues in columns by status; each status is a choice that changes the row in its file."""
     its = PR.issues(slug, user)
-    pick = lambda i: f"""<select class="module-select" name="value" style="width:auto" hx-post="/im/in" hx-target="body" hx-swap="none" hx-trigger="change" hx-vals='{json.dumps({"type": "muninn_issue_set", "lvl": 1, "slug": slug, "iid": i["id"]})}'>{"".join(f'<option{" selected" if s == _status_of(i) else ""}>{s}</option>' for s in PR.STATUSES)}</select>"""
-    card = lambda i: f"""<div class="mn-issue"><b>{UI.escape(i["id"])}</b> {UI.escape(i["cells"].get("issue", ""))}<div class="row">{pick(i)}<span class="status-label">{UI.escape(i["cells"].get("where", ""))}</span></div></div>"""
-    cols = "".join(f"""<div><div class="list-panel-title">{st} ({sum(1 for i in its if _status_of(i) == st)})</div>{"".join(card(i) for i in its if _status_of(i) == st) or _empty("none")}</div>""" for st in PR.STATUSES)
+    pick = lambda i: f"""<select class="module-select" name="value" style="width:auto" hx-post="/im/in" hx-target="body" hx-swap="none" hx-trigger="change" hx-vals='{json.dumps({"type": "muninn_issue_set", "lvl": 1, "slug": slug, "iid": i["id"]})}'>{"".join(f'<option{" selected" if s == _status_of(i) else ""}>{s}</option>' for s in PR.statuses(slug))}</select>"""
+    card = lambda i: f"""<div class="mn-issue"><b>{UI.escape(i["id"])}</b> {UI.escape(i["cells"].get("issue") or next((v for k, v in i["cells"].items() if k not in ("id", "status")), ""))}<div class="row">{pick(i)}<span class="status-label">{UI.escape(i["cells"].get("where", ""))}</span></div></div>"""
+    cols = "".join(f"""<div><div class="list-panel-title">{st} ({sum(1 for i in its if _status_of(i) == st)})</div>{"".join(card(i) for i in its if _status_of(i) == st) or _empty("none")}</div>""" for st in PR.statuses(slug))
     return f"""<div class="mn-board">{cols}</div>""" if its else _empty("No issue table in this project (a Markdown table with an ID column and a Status column).")
 
 def _project_html(user: str, slug: str, note: str = "") -> str:
